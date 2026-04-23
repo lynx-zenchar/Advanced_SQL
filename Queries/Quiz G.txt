@@ -1,0 +1,155 @@
+## Quiz G
+
+
+1. ST_DWITHIN() with Census
+```sql
+SELECT
+
+  ls.LoanNumber,
+
+  ls.InitialApprovalAmount,
+
+  ci.tract_median_income,
+
+  ci.tract_povpercent
+
+FROM `classdata-324219.ppp_states.loan_status` ls
+
+JOIN `classdata-324219.ppp_states.location` loc
+
+  ON ls.LoanNumber = loc.LoanNumber
+
+JOIN `classdata-324219.ppp_states.census_income` ci
+
+  ON loc.geo_id = ci.tract_geo_id
+
+WHERE ci.tract_median_income < 50000
+```
+This query basically uses ST_DWITHIN() to check to see if the PPP Loans reached any low-income areas/businesses who might have genuinely needed the loan. This is in accordance to the purpose of why the PPP was established during covid. https://home.treasury.gov/policy-issues/coronavirus/assistance-for-small-businesses/paycheck-protection-program (US Treasury PPP Page)
+
+2. Row_Number()
+```sql
+SELECT *
+
+FROM (
+
+  SELECT
+
+    ls.LoanNumber,
+
+    bd.BusinessAgeDescription,
+
+    ls.InitialApprovalAmount,
+
+    ls.PAYROLL_PROCEED,
+
+    (ls.PAYROLL_PROCEED / NULLIF(ls.InitialApprovalAmount, 0)) AS perc_payroll,
+
+    ROW_NUMBER() OVER (
+
+      PARTITION BY bd.BusinessAgeDescription
+
+      ORDER BY (ls.PAYROLL_PROCEED / NULLIF(ls.InitialApprovalAmount, 0)) ASC
+
+    ) AS Row_N
+
+  FROM `classdata-324219.ppp_states.loan_status` ls
+
+  JOIN `classdata-324219.ppp_states.business_demographics` bd
+
+    ON ls.LoanNumber = bd.LoanNumber
+
+)
+
+WHERE Row_N = 1
+```
+This is a variant of the query below, but this uses ROW_NUM() to identify the worst-case loan per category, whose loan activity and spending may disqualify it from First Draw PPP Loan forgiveness if the firm goes bankrupt. (PPP FAQ, P.24, Q. 59)
+
+
+3. Rank()
+```sql
+SELECT
+
+  ls.LoanNumber,
+
+  ls.InitialApprovalAmount,
+
+  ls.PAYROLL_PROCEED,
+
+  (ls.PAYROLL_PROCEED / NULLIF(ls.InitialApprovalAmount, 0)) * 100 AS PercPayroll,
+
+  bd.BusinessAgeDescription,
+
+  RANK() OVER(
+
+    PARTITION BY bd.BusinessAgeDescription
+
+    ORDER BY (ls.PAYROLL_PROCEED / NULLIF(ls.InitialApprovalAmount, 0)) * 100
+
+  ) AS RANK_N
+
+FROM `classdata-324219.ppp_states.loan_status` AS ls
+
+JOIN `classdata-324219.ppp_states.business_demographics` AS bd
+
+  ON ls.LoanNumber = bd.LoanNumber
+
+  
+
+WHERE (ls.PAYROLL_PROCEED / NULLIF(ls.InitialApprovalAmount, 0)) <= 0.6;
+```
+
+What this query basically does is rank every loan by business age type by the percentage of their loans (in InitialApprovalAmount) they spent on payroll. This is relevant for downstream fraud detection and potential First Draw PPP Loan forgiveness if the business goes bankrupt. The condition exists to look at businesses that took on loans and spent less than 60% of their loans on payroll to potentially eliminate businesses not eligible for First Draw PPP Loan forgiveness. (PPP FAQ, P.24, Q. 59)
+4. Ntile()
+```sql
+SELECT
+
+  ls.LoanNumber,
+
+  ls.InitialApprovalAmount,
+
+  (ls.PAYROLL_PROCEED / NULLIF(ls.InitialApprovalAmount, 0)) AS perc_payroll,
+
+  NTILE(4) OVER (
+
+    ORDER BY (ls.PAYROLL_PROCEED / NULLIF(ls.InitialApprovalAmount, 0))
+
+  ) AS payroll_quartile
+
+FROM `classdata-324219.ppp_states.loan_status` ls
+```
+This query segments loans into compliance risk buckets (quartiles) based on (similar to the query above) the percentage of the approved loan the firm spent on payroll. (PPP FAQ, P.24, Q. 59) 
+The higher risk categories for non-approval for loan forgiveness and possible downstream fraud may be identified within the 1st quartile, whereas those in the upper quartiles like 4, have spent way more in their payroll than they ever took on loans.
+5. Percent_Rank()
+```sql
+SELECT *
+
+FROM(
+
+  SELECT
+
+    ls.LoanNumber,
+
+    bd.BusinessAgeDescription,
+
+    (ls.PAYROLL_PROCEED / NULLIF(ls.InitialApprovalAmount, 0)) AS perc_payroll,
+
+    PERCENT_RANK() OVER (
+
+      PARTITION BY bd.BusinessAgeDescription
+
+      ORDER BY (ls.PAYROLL_PROCEED / NULLIF(ls.InitialApprovalAmount, 0))
+
+    ) AS pct_rank
+
+  FROM `classdata-324219.ppp_states.loan_status` ls
+
+  JOIN `classdata-324219.ppp_states.business_demographics` bd
+
+    ON ls.LoanNumber = bd.LoanNumber)
+
+WHERE pct_rank <= 0.05
+```
+This query uses PERCENT_RANK() to measure how extreme each loan is relative to peers (within business age). I put the condition pct_rank <= 0.05 to filter for more outlier cases. This is relevant for the identification of eligibility for loan forgiveness (PPP FAQ, P.24, Q. 59).
+
+

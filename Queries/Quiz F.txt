@@ -1,0 +1,132 @@
+Quiz F
+
+1. A simple case expression (you can use the same potential insight for both case examples)
+SELECT 
+    b.BorrowerName, 
+    bd.BusinessAgeDescription,
+    CASE bd.BusinessAgeDescription
+        WHEN 'New Business or 2 years or less' THEN 'High Priority Review'
+        WHEN 'Existing or more than 2 years' THEN 'Standard Review'
+        ELSE 'Uncategorized'
+    END AS Risk_Category,
+    ls.InitialApprovalAmount
+FROM `classdata-324219.ppp_states.borrowers` AS b
+JOIN `classdata-324219.ppp_states.business_demographics` AS bd 
+    ON b.LoanNumber = bd.LoanNumber
+JOIN `classdata-324219.ppp_states.loan_status` AS ls 
+    ON b.LoanNumber = ls.LoanNumber
+LIMIT 1000;
+
+Explanation: This query uses a simple case expression to flag businesses that are less than 2 years old.
+Suspicious Insight: According to the PPP guidelines, loans were based on 2019 or early 2020 payroll. A "New Business" (less than 2 years old) receiving a very high InitialApprovalAmount might be suspicious if they lacked the historical tax filings required to prove the payroll costs they claimed on the application.
+
+
+2. A searched case expression
+SELECT 
+    b.BorrowerName, 
+    ls.InitialApprovalAmount,
+    CASE 
+        WHEN ls.InitialApprovalAmount >= 2000000 THEN 'Automatic SBA Audit Required'
+        WHEN ls.InitialApprovalAmount >= 150000 AND ls.InitialApprovalAmount < 2000000 THEN 'High Scrutiny'
+        ELSE 'Standard Review'
+    END AS Audit_Priority
+FROM `classdata-324219.ppp_states.borrowers` AS b
+JOIN `classdata-324219.ppp_states.loan_status` AS ls 
+    ON b.LoanNumber = ls.LoanNumber
+ORDER BY ls.InitialApprovalAmount DESC
+LIMIT 1000;
+
+Explanation: This searched case expression categorizes loans based on specific dollar thresholds.
+Suspicious Insight: FAQ #46 states that all loans of $2 million or greater will be reviewed by the SBA to ensure the "good faith certification" of economic necessity was met. Transactions categorized as "Automatic SBA Audit Required" are inherently higher risk for the program's integrity and are prioritized for potential fraud or misuse of funds.
+
+
+3. If() function
+
+SELECT 
+    b.BorrowerName, 
+    pi.JobsReported, 
+    ls.InitialApprovalAmount,
+    IF(pi.JobsReported = 0 AND ls.InitialApprovalAmount > 25000, 'Potential Ghost Payroll', 'Valid') AS Job_Status_Flag
+FROM `classdata-324219.ppp_states.borrowers` AS b
+JOIN `classdata-324219.ppp_states.project_info` AS pi 
+    ON b.LoanNumber = pi.LoanNumber
+JOIN `classdata-324219.ppp_states.loan_status` AS ls 
+    ON b.LoanNumber = ls.LoanNumber
+
+ORDER BY Job_Status_Flag ASC
+LIMIT 1000;
+
+Explanation: This query uses the IF() function to identify cases where a borrower received more than $25,000 but reported zero jobs saved.
+Suspicious Insight: The PPP application's primary certification is that the funds are necessary to support "ongoing operations" and "retain workers." A loan with zero jobs reported is highly suspicious, as the loan amount is mathematically calculated as 2.5x the average monthly payroll for employees. If there are no jobs, there should technically be no payroll-based loan.
+
+4. ST_DWITHIN()
+SELECT
+    a.LoanNumber        AS LoanNumber_A,
+    a_b.BorrowerName    AS BorrowerName_A,
+    b.LoanNumber        AS LoanNumber_B,
+    b_b.BorrowerName    AS BorrowerName_B,
+    a_ls.InitialApprovalAmount AS LoanAmount_A,
+    b_ls.InitialApprovalAmount AS LoanAmount_B,
+    ST_Distance(a.geopoint, b.geopoint) AS DistanceMeters
+FROM `classdata-324219.ppp_states.location` a
+JOIN `classdata-324219.ppp_states.location` b
+    ON a.LoanNumber < b.LoanNumber
+    AND ST_DWithin(a.geopoint, b.geopoint, 50)
+JOIN `classdata-324219.ppp_states.borrowers` a_b   ON a.LoanNumber = a_b.LoanNumber
+JOIN `classdata-324219.ppp_states.borrowers` b_b   ON b.LoanNumber = b_b.LoanNumber
+JOIN `classdata-324219.ppp_states.loan_status` a_ls ON a.LoanNumber = a_ls.LoanNumber
+JOIN `classdata-324219.ppp_states.loan_status` b_ls ON b.LoanNumber = b_ls.LoanNumber
+WHERE a_b.BorrowerName <> b_b.BorrowerName
+ORDER BY DistanceMeters ASC, a_ls.InitialApprovalAmount DESC;
+
+Explanation: This query uses ST_DWithin to find pairs of differently-named borrowers whose geocoordinates fall within 50 meters of each other — effectively the same address. a.LoanNumber < b.LoanNumber prevents duplicate pairs and self-joins. 
+Suspicious Insight: Results are suspicious because the application form (Question 3) requires disclosure of all affiliated businesses sharing common ownership or management. Undisclosed co-located entities likely represent shell companies violating the affiliation rules outlined in FAQs #4 and #5.
+
+
+5. A window function of your choice
+SELECT
+    sub.LoanNumber,
+    sub.BorrowerName,
+    sub.BorrowerState,
+    sub.NAICSCode,
+    sub.InitialApprovalAmount,
+    sub.JobsReported,
+    sub.AmountPerJob,
+    sub.PeerRank,
+    sub.PeerCount,
+    sub.PeerAvgLoan,
+    ROUND(sub.InitialApprovalAmount / NULLIF(sub.PeerAvgLoan, 0), 2) AS RatioToPeerAvg
+FROM (
+    SELECT
+        b.LoanNumber,
+        b.BorrowerName,
+        b.BorrowerState,
+        bd.NAICSCode,
+        ls.InitialApprovalAmount,
+        pi.JobsReported,
+        ROUND(ls.InitialApprovalAmount / NULLIF(pi.JobsReported, 0), 2) AS AmountPerJob,
+        RANK() OVER (
+            PARTITION BY bd.NAICSCode, b.BorrowerState
+            ORDER BY ls.InitialApprovalAmount DESC
+        ) AS PeerRank,
+        COUNT(*) OVER (
+            PARTITION BY bd.NAICSCode, b.BorrowerState
+        ) AS PeerCount,
+        ROUND(AVG(ls.InitialApprovalAmount) OVER (
+            PARTITION BY bd.NAICSCode, b.BorrowerState
+        ), 2) AS PeerAvgLoan
+    FROM `classdata-324219.ppp_states.borrowers` b
+    JOIN `classdata-324219.ppp_states.business_demographics` bd ON b.LoanNumber = bd.LoanNumber
+    JOIN `classdata-324219.ppp_states.loan_status` ls           ON b.LoanNumber = ls.LoanNumber
+    JOIN `classdata-324219.ppp_states.project_info` pi          ON b.LoanNumber = pi.LoanNumber
+    WHERE bd.NAICSCode IS NOT NULL
+) sub
+WHERE
+    sub.PeerRank = 1
+    AND sub.PeerCount >= 10
+    AND sub.InitialApprovalAmount > (sub.PeerAvgLoan * 3)
+ORDER BY RatioToPeerAvg DESC;
+
+Explanation: This query uses RANK() partitioned by NAICS code and state to compare each borrower against industry and geographic peers. AVG() and COUNT() window functions run over the same partition to compute peer averages and group size. 
+
+Results are suspicious because PPP loan amounts are derived directly from average monthly payroll.  A borrower exceeding 3× their peer average while reporting similar headcount almost certainly inflated payroll figures, the most common fraud method in the dataset.
